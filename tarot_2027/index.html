@@ -354,6 +354,9 @@
   .btn-row .btn.icon { padding: 0; }
   .btn-row .btn.icon svg { width: 20px; height: 20px; }
   .btn-row .btn svg { width: 17px; height: 17px; }
+  /* открыт чужой талисман по ссылке: только «Вытянуть свою карту» */
+  .btn-row.solo { grid-template-columns: 1fr; }
+  .btn-row.solo .btn.icon { display: none; }
 
   /* ---------- Экран 3: талисман ---------- */
   .talisman {
@@ -1043,6 +1046,53 @@
   const userName = (inTelegram && tg.initDataUnsafe?.user?.first_name)
     || (Math.random() < .5 ? 'Путник' : 'Звезда отдела');
 
+  /* ================== ССЫЛКА НА РЕЗУЛЬТАТ ================== */
+  // Прямая ссылка на Mini App из @BotFather (/newapp), например 'https://t.me/office_oracle_bot/oracle'.
+  // С ней «Поделиться» отправляет ссылку, которая открывает талисман прямо в Telegram.
+  // Если оставить пустой — ссылка ведёт на веб-версию этой страницы (?r=…).
+  const APP_LINK = '';
+
+  // Результат кодируется в параметр startapp (Telegram разрешает A-Z a-z 0-9 _ -, до 64 символов):
+  // c<номер карты><r|u>_<имя в base64url>
+  const b64url = {
+    enc(str) {
+      const bytes = new TextEncoder().encode(str);
+      let bin = ''; bytes.forEach((b) => { bin += String.fromCharCode(b); });
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    },
+    dec(str) {
+      const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/'));
+      return new TextDecoder().decode(Uint8Array.from(bin, (ch) => ch.charCodeAt(0)));
+    }
+  };
+  const encodeResult = (card, isReversed, name) => {
+    let n = [...String(name || '').trim()];
+    while (n.length && new TextEncoder().encode(n.join('')).length > 36) n.pop(); // ≤ 64 символов итого
+    return `c${card.id}${isReversed ? 'r' : 'u'}` + (n.length ? '_' + b64url.enc(n.join('')) : '');
+  };
+  const decodeResult = (param) => {
+    const m = /^c(\d{1,2})([ru])(?:_([A-Za-z0-9_-]+))?$/.exec(param || '');
+    if (!m) return null;
+    const card = CARDS.find((c) => c.id === +m[1]);
+    if (!card) return null;
+    let name = '';
+    try { name = m[3] ? b64url.dec(m[3]).trim() : ''; } catch (e) { /* битое имя — не страшно */ }
+    return { card, isReversed: m[2] === 'r', name: name || 'Коллега' };
+  };
+  const resultLink = (param) => {
+    if (APP_LINK) return `${APP_LINK}?startapp=${param}`;
+    const u = new URL(location.href);
+    u.hash = ''; // в Telegram в хэше лежат служебные данные пользователя
+    u.search = '';
+    u.searchParams.set('r', param);
+    return u.toString();
+  };
+  const sharedResult = (() => {
+    const q = new URLSearchParams(location.search);
+    return decodeResult((inTelegram && tg.initDataUnsafe?.start_param)
+      || q.get('tgWebAppStartParam') || q.get('startapp') || q.get('r'));
+  })();
+
   const haptic = {
     light() {
       if (inTelegram && tg.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
@@ -1112,7 +1162,8 @@
   };
 
   /* ================== СОСТОЯНИЕ ================== */
-  const state = { card: null, isReversed: false, progress: 0, done: false, flipped: false, screen: 's1' };
+  // owner — имя коллеги, если открыт чужой талисман по ссылке
+  const state = { card: null, isReversed: false, progress: 0, done: false, flipped: false, screen: 's1', owner: null };
 
   // Положение карты: 50/50, но без длинных серий — после двух одинаковых подряд
   // выпадает противоположное. История — только реально открытые карты, переживает перезагрузку.
@@ -1564,6 +1615,9 @@
     setTimeout(() => window.confetti({ particleCount: 40, angle: 60, spread: 55, origin: { x: 0, y: .75 }, colors, disableForReducedMotion: true }), 150);
     setTimeout(() => window.confetti({ particleCount: 40, angle: 120, spread: 55, origin: { x: 1, y: .75 }, colors, disableForReducedMotion: true }), 300);
   };
+  const readyKicker = () => state.owner
+    ? `✦ Талисман · ${state.owner} ✦`
+    : '✦ Талисман готов · С наступающим! ✦';
   function assembleTalisman() {
     asmTimers.forEach(clearTimeout); asmTimers = [];
     const stage = $('tStage'), garland = $('garland'), btns = $('s3Btns'), kicker = $('s3Kicker');
@@ -1573,7 +1627,7 @@
 
     stage.classList.remove('built'); stage.classList.add('assembling');
     garland.classList.remove('lit'); btns.classList.add('wait');
-    kicker.textContent = '✦ Звёзды собирают твой талисман… ✦';
+    kicker.textContent = state.owner ? `✦ ${state.owner} делится талисманом… ✦` : '✦ Звёзды собирают твой талисман… ✦';
     relayoutTalisman();
     void stage.offsetWidth; // зафиксировать стартовое состояние перед анимацией
 
@@ -1599,21 +1653,23 @@
       at(250 + 2 * DEAL + 450, () => { haptic.success(); dg.classList.add('lit'); starBurst(deck); });
       at(250 + 2 * DEAL + 1100, () => {
         btns.classList.remove('wait');
-        kicker.textContent = '✦ Талисман готов · С наступающим! ✦';
+        kicker.textContent = readyKicker();
         if (!deckSwiped && !reducedMotion) dcards[order[0]].classList.add('nudge');
+        prerenderTalisman();
       });
       return;
     }
     at(300, () => { stage.classList.remove('assembling'); stage.classList.add('built'); });
     const sealAt = 300 + (steps.length - 1) * STEP + 250;
     at(sealAt, () => { haptic.success(); garland.classList.add('lit'); starBurst($('talisman')); });
-    at(sealAt + 800, () => { btns.classList.remove('wait'); kicker.textContent = '✦ Талисман готов · С наступающим! ✦'; });
+    at(sealAt + 800, () => { btns.classList.remove('wait'); kicker.textContent = readyKicker(); prerenderTalisman(); });
   }
 
   async function prepareTalisman() {
     const c = state.card;
     $('tWishText').textContent = OFFICE_WISHES[c.id] || OFFICE_WISHES[1];
-    $('tName').textContent = userName;
+    const name = state.owner || userName;
+    $('tName').textContent = name;
     $('tRoman').textContent = 'АРКАН · ' + c.roman;
     $('tTitle').textContent = c.title;
     $('tRu').textContent = c.ru;
@@ -1632,7 +1688,7 @@
     });
 
     // те же данные — в колоду карточек для телефона
-    $('dName').textContent = userName;
+    $('dName').textContent = name;
     $('dRoman').textContent = 'АРКАН · ' + c.roman;
     $('dTitle').textContent = c.title;
     $('dRu').textContent = c.ru;
@@ -1652,15 +1708,18 @@
 
   const talismanFileName = () => `talisman-2027-${state.card.title.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.png`;
 
-  $('btnSave').addEventListener('click', async () => {
-    haptic.light();
-    if (typeof window.html2canvas !== 'function') { toast('Магия ещё загружается — попробуй через секунду'); return; }
-    const btn = $('btnSave');
-    btn.disabled = true;
-    try {
+  // PNG талисмана: на экране он уменьшен под телефон, поэтому снимаем полноразмерную копию,
+  // спрятанную под фоном; в ней включается вид «открытки» с пастельным фоном.
+  // Результат кэшируется, чтобы «Поделиться» сразу открывало системное меню (жест пользователя не «остывает»).
+  let pngCache = { key: '', promise: null };
+  const resultKey = () => `${state.card.id}${state.isReversed ? 'r' : 'u'}${state.owner || userName}`;
+  function renderTalismanFile() {
+    const key = resultKey();
+    if (pngCache.key === key && pngCache.promise) return pngCache.promise;
+    const promise = (async () => {
+      if (typeof window.html2canvas !== 'function') throw new Error('html2canvas not loaded');
       await document.fonts?.ready;
-      // На экране талисман уменьшен под размер телефона, поэтому снимаем его полноразмерную копию,
-      // спрятанную под фоном; в ней включается вид «открытки» с пастельным фоном
+      await loadCardImage(state.card);
       const box = document.createElement('div');
       box.className = 't-capture-box';
       const copy = $('tStage').cloneNode(true);
@@ -1679,8 +1738,26 @@
       }
       const dataUrl = canvas.toDataURL('image/png');
       const blob = await (await fetch(dataUrl)).blob();
-      const file = new File([blob], talismanFileName(), { type: 'image/png' });
+      return { dataUrl, blob, file: new File([blob], talismanFileName(), { type: 'image/png' }) };
+    })();
+    promise.catch(() => { if (pngCache.promise === promise) pngCache = { key: '', promise: null }; });
+    pngCache = { key, promise };
+    return promise;
+  }
+  // заранее, когда талисман собран и анимации закончились
+  const prerenderTalisman = () => {
+    if (state.owner || location.protocol === 'file:') return;
+    const run = () => { if (state.screen === 's3' && typeof window.html2canvas === 'function') renderTalismanFile().catch(() => {}); };
+    (window.requestIdleCallback || ((f) => setTimeout(f, 300)))(run, { timeout: 1500 });
+  };
 
+  $('btnSave').addEventListener('click', async () => {
+    haptic.light();
+    if (typeof window.html2canvas !== 'function') { toast('Магия ещё загружается — попробуй через секунду'); return; }
+    const btn = $('btnSave');
+    btn.disabled = true;
+    try {
+      const { dataUrl, blob, file } = await renderTalismanFile();
       if (inTelegram) {
         // В Telegram прямое скачивание не работает — пробуем системное «Поделиться», иначе показываем картинку
         if (navigator.canShare?.({ files: [file] })) {
@@ -1711,18 +1788,62 @@
   $('overlayClose').addEventListener('click', () => $('overlay').classList.remove('show'));
   $('overlay').addEventListener('click', (e) => { if (e.target === $('overlay')) $('overlay').classList.remove('show'); });
 
-  $('btnShare').addEventListener('click', () => {
+  // Текст результата: карта, формула удачи и офисное пожелание + ссылка, открывающая этот же талисман
+  const resultText = () => {
+    const c = state.card;
+    const lines = [
+      `🔮 Мой астральный талисман на 2027 год`,
+      `Аркан ${c.roman} · ${c.title} (${c.ru}), ${state.isReversed ? 'перевёрнутое' : 'прямое'} положение`,
+      '',
+      ...c.formula.map((v, i) => `${FORMULA_LABELS[i].ico} ${FORMULA_LABELS[i].lbl}: ${v}`),
+      '',
+      `💼 Офисное пожелание: ${OFFICE_WISHES[c.id] || OFFICE_WISHES[1]}`
+    ];
+    return lines.join('\n');
+  };
+  const SHARE_CTA = 'Открой ссылку, чтобы увидеть мой талисман и вытянуть свою карту ✨';
+  const isTouch = window.matchMedia?.('(pointer: coarse)').matches;
+
+  $('btnShare').addEventListener('click', async () => {
     haptic.light();
-    // без хэша: в Telegram там лежат служебные данные пользователя
-    const pageUrl = location.href.split('#')[0];
-    const card = state.card;
-    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(pageUrl)}&text=${encodeURIComponent('Мой аркан на 2027 год: ' + card.title + ' ✨ Узнай своё предсказание от Огненной Козы!')}`;
+    const link = resultLink(encodeResult(state.card, state.isReversed, userName));
+    const text = resultText();
+
+    // 1) Телефон с системным меню «Поделиться» (iOS, мобильные браузеры): отправляем саму картинку талисмана
+    if (isTouch && navigator.canShare && pngCache.key === resultKey()) {
+      try {
+        const { file } = await pngCache.promise;
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], text: `${text}\n\n${SHARE_CTA}\n${link}` });
+          haptic.success();
+          return;
+        }
+      } catch (e) {
+        if (e.name === 'AbortError') return; // пользователь закрыл меню
+      }
+    }
+
+    // 2) Везде: окно выбора чата Telegram с текстом результата и ссылкой на талисман
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(`${text}\n\n${SHARE_CTA}`)}`;
     if (inTelegram && tg.openTelegramLink) tg.openTelegramLink(shareUrl);
     else window.open(shareUrl, '_blank', 'noopener');
   });
 
+  const setOwner = (owner) => {
+    state.owner = owner;
+    $('s3Btns').classList.toggle('solo', !!owner);
+    const again = $('btnAgain');
+    again.lastChild.textContent = owner ? ' Вытянуть свою карту ' : ' Ещё карта ';
+    again.setAttribute('aria-label', owner ? 'Вытянуть свою карту' : 'Вытянуть другую карту');
+  };
   const restart = () => {
     haptic.light();
+    if (state.owner) {
+      setOwner(null);
+      // убрать ?r= из адреса, чтобы перезагрузка не возвращала чужой талисман
+      const u = new URL(location.href);
+      if (u.searchParams.has('r')) { u.searchParams.delete('r'); history.replaceState(null, '', u.toString()); }
+    }
     resetRitual();
     showScreen('s1');
   };
@@ -1730,7 +1851,8 @@
 
   if (inTelegram && tg.BackButton) {
     tg.BackButton.onClick(() => {
-      if (state.screen === 's3') showScreen('s2');
+      if (state.screen === 's3' && !state.owner) showScreen('s2');
+      else if (state.screen === 's3') restart();
       else if (state.screen === 's2') restart();
     });
   }
@@ -1742,8 +1864,19 @@
   });
 
   /* ================== СТАРТ ================== */
-  drawCard();
-  renderProgress();
+  if (sharedResult) {
+    // Открыта ссылка «поделиться»: сразу показываем талисман коллеги
+    state.card = sharedResult.card;
+    state.isReversed = sharedResult.isReversed;
+    setOwner(sharedResult.name);
+    renderProgress();
+    prepareTalisman();
+    showScreen('s3');
+    requestAnimationFrame(assembleTalisman);
+  } else {
+    drawCard();
+    renderProgress();
+  }
 })();
 </script>
 </body>
